@@ -3946,11 +3946,16 @@ class RigidBodyPhysics {
     
     let targetPitch = 0, targetRoll = 0, yawRate = 0;
     let isDirPressed = false;
-    
-    if(keys['arrowup']) { targetPitch = -mode.maxTilt; isDirPressed = true; }    
-    if(keys['arrowdown']) { targetPitch = mode.maxTilt; isDirPressed = true; }    
-    if(keys['arrowleft']) { targetRoll = mode.maxTilt; isDirPressed = true; }   // roll + (eixo Z, ordem YXZ) = empuxo para -X = ESQUERDA    
-    if(keys['arrowright']) { targetRoll = -mode.maxTilt; isDirPressed = true; } // roll - = empuxo para +X = DIREITA    
+
+    // Inclinação física máxima = 75°. Acima de 90° o empuxo (que sai do "topo" do drone) passa a apontar
+    // para baixo e W + seta fazia o drone mergulhar (era o caso do SPORT, que tinha 120°).
+    // Com 75° o empuxo sempre mantém componente vertical para cima, em qualquer modo.
+    const tiltCap = Math.min(mode.maxTilt, THREE.MathUtils.degToRad(75));
+
+    if(keys['arrowup']) { targetPitch = -tiltCap; isDirPressed = true; }    
+    if(keys['arrowdown']) { targetPitch = tiltCap; isDirPressed = true; }    
+    if(keys['arrowleft']) { targetRoll = tiltCap; isDirPressed = true; }   // roll + (eixo Z, ordem YXZ) = empuxo para -X = ESQUERDA    
+    if(keys['arrowright']) { targetRoll = -tiltCap; isDirPressed = true; } // roll - = empuxo para +X = DIREITA    
     
     // Giro suave: a velocidade angular acelera e desacelera gradualmente (antes era instantâneo e 2.8 rad/s)
     let yawTarget = 0;
@@ -3963,8 +3968,10 @@ class RigidBodyPhysics {
     const cosPitch = Math.cos(this.drone.rotation.pitch);
     const cosRoll = Math.cos(this.drone.rotation.roll);
     
-    // Reduzido para permitir ângulos extremos sem perder completamente a referência de empuxo base
-    const tiltFactor = Math.max(0.2, cosPitch * cosRoll); 
+    // Compensação de gravidade pela inclinação. Com pitch e roll limitados a 75° (tiltCap), o menor valor de
+    // cos(pitch)*cos(roll) é ~0,067; o piso de 0,05 garante compensação total em qualquer combinação
+    // (antes o piso era 0,2 e, em diagonal, o drone perdia altura mesmo segurando W).
+    const tiltFactor = Math.max(0.05, cosPitch * cosRoll); 
     
     let thrust = hoverThrust / tiltFactor; 
 
@@ -3992,8 +3999,10 @@ class RigidBodyPhysics {
     this.drone.rotation.yaw += yawRate * dt;
     
     let lerpSpeed = isDirPressed ? (mode.id === 'SPORT' ? 35 : (mode.id === 'NORMAL' ? 20 : 10)) : 15; 
-    this.drone.rotation.pitch = THREE.MathUtils.lerp(this.drone.rotation.pitch, targetPitch, dt * lerpSpeed);
-    this.drone.rotation.roll = THREE.MathUtils.lerp(this.drone.rotation.roll, targetRoll, dt * lerpSpeed);
+    // Math.min(1, ...) evita ultrapassar o alvo quando o FPS está baixo (SPORT usa lerpSpeed 35).
+    const lerpT = Math.min(1, dt * lerpSpeed);
+    this.drone.rotation.pitch = THREE.MathUtils.lerp(this.drone.rotation.pitch, targetPitch, lerpT);
+    this.drone.rotation.roll = THREE.MathUtils.lerp(this.drone.rotation.roll, targetRoll, lerpT);
 
     this.applyPhysics(thrust, dt, false, keys);
   }
