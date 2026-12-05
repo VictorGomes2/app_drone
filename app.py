@@ -1,5 +1,6 @@
 import os
 import base64
+import re
 import math
 import random
 import logging
@@ -12,6 +13,7 @@ from flask_cors import CORS
 from flask_sqlalchemy import SQLAlchemy
 from flask_socketio import SocketIO, emit
 from sqlalchemy import text
+from werkzeug.security import generate_password_hash, check_password_hash
 
 # =========================================================
 # AEROENGINE — API, AUTENTICAÇÃO E ESPAÇO AÉREO MULTIPLAYER
@@ -37,6 +39,23 @@ elif db_url.startswith("postgresql://"):
 
 app.config["SQLALCHEMY_DATABASE_URI"] = db_url
 app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
+
+# Neon (Postgres serverless) derruba conexões ociosas e o pool ficava com conexões mortas
+# ("SSL SYSCALL error: EOF detected" / "bad record mac"). pre_ping testa a conexão antes de usar,
+# recycle renova as antigas e keepalives evitam o corte por inatividade.
+_engine_opts = {"pool_pre_ping": True, "pool_recycle": 240}
+if db_url.startswith("postgresql"):
+    _engine_opts.update({
+        "pool_size": 5,
+        "max_overflow": 5,
+        "connect_args": {
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 5,
+        },
+    })
+app.config["SQLALCHEMY_ENGINE_OPTIONS"] = _engine_opts
 db = SQLAlchemy(app)
 
 
@@ -194,7 +213,7 @@ class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     username = db.Column(db.String(80), unique=True, nullable=False)
     password = db.Column(db.String(200), nullable=False)
-    approved = db.Column(db.Boolean, default=False)
+    approved = db.Column(db.Boolean, default=True)  # cadastro público: sem aprovação do administrador
     flightTimeSec = db.Column(db.Integer, default=0)
     missions = db.Column(db.JSON, default=lambda: [False] * 15)
 
@@ -326,51 +345,129 @@ def online_status():
         for p in active_pilots.values()
     ]})
 
+# -------------------------- Cadastro / login públicos --------------------------
+
+USERNAME_RE = re.compile(r"^[\w .\-À-ÿ]{3,24}$")   # sem < > & aspas: evita HTML/JS injetado no nome
+RESERVED_NAMES = {"ADMIN", "ADMINISTRADOR", "ROOT", "SYSTEM", "SISTEMA"}
+_rate_hits = {}
+_rate_lock = RLock()
+
+def client_ip():
+    fwd = request.headers.get("X-Forwarded-For", "")
+    return (fwd.split(",")[0].strip() or request.remote_addr or "?")
+
+def rate_limited(bucket, limit, window_sec):
+    """Limite simples por IP (memória do processo; o Render roda 1 worker)."""
+    now = time.time()
+    key = (bucket, client_ip())
+    with _rate_lock:
+        hits = [t for t in _rate_hits.get(key, []) if now - t < window_sec]
+        if len(hits) >= limit:
+            _rate_hits[key] = hits
+            return True
+        hits.append(now)
+        _rate_hits[key] = hits
+        if len(_rate_hits) > 5000:   # limpeza para não crescer sem fim
+            for k in [k for k, v in _rate_hits.items() if not v or now - v[-1] > 3600]:
+                _rate_hits.pop(k, None)
+    return False
+
+def too_many():
+    return jsonify({"success": False, "msg": "Muitas tentativas. Aguarde alguns minutos."}), 429
+
+def verify_password(user, password):
+    """Aceita hash novo e o formato antigo (base64); contas antigas são migradas para hash no primeiro login."""
+    stored = user.password or ""
+    if stored.startswith("pbkdf2:"):
+        return check_password_hash(stored, password)
+    legacy = base64.b64encode(password.encode("utf-8")).decode("utf-8")
+    if stored == legacy:
+        user.password = generate_password_hash(password, method="pbkdf2:sha256")
+        db.session.commit()
+        return True
+    return False
+
+def public_user(user):
+    return {
+        "username": user.username,
+        "approved": True,
+        "flightTimeSec": user.flightTimeSec or 0,
+        "missions": user.missions or [False] * 15,
+    }
+
 @app.post("/api/register")
 def register():
+    if rate_limited("register", 8, 3600):
+        return too_many()
     data = request.get_json(silent=True) or {}
     username = str(data.get("username", "")).strip().upper()
     password = str(data.get("password", ""))
     if not username or not password:
         return jsonify({"success": False, "msg": "Preencha todos os campos."}), 400
-    if len(username) > 80 or len(password) > 256:
-        return jsonify({"success": False, "msg": "Usuário ou senha excede o limite permitido."}), 400
+    if not USERNAME_RE.match(username):
+        return jsonify({"success": False, "msg": "Nome de piloto inválido: use 3 a 24 letras, números, espaço, ponto, hífen ou _."}), 400
+    if username in RESERVED_NAMES:
+        return jsonify({"success": False, "msg": "Esse nome é reservado."}), 400
+    if len(password) < 4 or len(password) > 256:
+        return jsonify({"success": False, "msg": "A senha precisa ter entre 4 e 256 caracteres."}), 400
     if User.query.filter_by(username=username).first():
         return jsonify({"success": False, "msg": "Usuário já existe na base."}), 409
 
-    is_first = User.query.count() == 0
-    encoded_password = base64.b64encode(password.encode("utf-8")).decode("utf-8")
     new_user = User(
         username=username,
-        password=encoded_password,
-        approved=is_first or username == "ADMIN",
+        password=generate_password_hash(password, method="pbkdf2:sha256"),
+        approved=True,
         missions=[False] * 15,
     )
     db.session.add(new_user)
-    db.session.commit()
-    return jsonify({"success": True, "msg": "Solicitação enviada ao Comando."})
+    try:
+        db.session.commit()
+    except Exception:
+        db.session.rollback()   # duas pessoas criando o mesmo nome ao mesmo tempo
+        return jsonify({"success": False, "msg": "Usuário já existe na base."}), 409
+    return jsonify({"success": True, "msg": "Conta criada! Bem-vindo, piloto.", "userData": public_user(new_user)})
 
 @app.post("/api/login")
 def login():
+    if rate_limited("login", 40, 600):
+        return too_many()
     data = request.get_json(silent=True) or {}
     username = str(data.get("username", "")).strip().upper()
     password = str(data.get("password", ""))
     user = User.query.filter_by(username=username).first()
     if not user:
         return jsonify({"success": False, "msg": "Usuário não encontrado."}), 404
-    encoded_password = base64.b64encode(password.encode("utf-8")).decode("utf-8")
-    if user.password != encoded_password:
+    if not verify_password(user, password):
         return jsonify({"success": False, "msg": "Credenciais inválidas."}), 401
-    if not user.approved:
-        return jsonify({"success": False, "msg": "Acesso pendente de liberação."}), 403
+    return jsonify({"success": True, "userData": public_user(user)})
 
-    user_data = {
-        "username": user.username,
-        "approved": user.approved,
-        "flightTimeSec": user.flightTimeSec,
-        "missions": user.missions or [False] * 15,
-    }
-    return jsonify({"success": True, "userData": user_data})
+@app.post("/api/progress")
+def save_progress():
+    """Salva tempo de voo e missões no banco. Exige usuário + senha (não há sessão/token)."""
+    if rate_limited("progress", 120, 600):
+        return too_many()
+    data = request.get_json(silent=True) or {}
+    username = str(data.get("username", "")).strip().upper()
+    password = str(data.get("password", ""))
+    user = User.query.filter_by(username=username).first()
+    if not user or not verify_password(user, password):
+        return jsonify({"success": False, "msg": "Credenciais inválidas."}), 401
+
+    try:
+        flight = int(float(data.get("flightTimeSec", 0)))
+    except (TypeError, ValueError):
+        flight = 0
+    flight = max(0, min(flight, 10**8))
+    missions_in = data.get("missions")
+    current = list(user.missions or [False] * 15)
+    current += [False] * (15 - len(current))
+    if isinstance(missions_in, list):
+        for i in range(min(15, len(missions_in))):
+            current[i] = bool(current[i]) or bool(missions_in[i])   # missão concluída nunca é "desfeita"
+    user.flightTimeSec = max(user.flightTimeSec or 0, flight)
+    user.missions = current[:15]
+    db.session.commit()
+    return jsonify({"success": True, "userData": public_user(user)})
 
 # -------------------------- Socket.IO --------------------------
 
@@ -567,6 +664,12 @@ def handle_delivery_action(data):
 
 with app.app_context():
     db.create_all()
+    # Cadastro agora é público: libera contas que estavam "pendentes" de aprovação.
+    try:
+        User.query.filter_by(approved=False).update({"approved": True})
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
 
 # Em produção (Gunicorn) o módulo é carregado no processo do worker.
 # Use 1 worker no Render para evitar rotinas duplicadas.
